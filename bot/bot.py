@@ -118,7 +118,7 @@ from pipecat.audio.vad.silero import SileroVADAnalyzer
 
 _T["silero_imported"] = time.time()
 
-from pipecat.frames.frames import LLMRunFrame
+from pipecat.frames.frames import LLMRunFrame, TTSSpeakFrame
 
 STATE["phase"] = "importing pipeline components"
 from pipecat.pipeline.pipeline import Pipeline
@@ -283,11 +283,20 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
         logger.info(f"Client connected (call #{STATE['calls']})")
-        # Kick off the conversation.
-        context.add_message(
-            {"role": "developer", "content": "Say hello and briefly introduce yourself."}
-        )
-        await task.queue_frames([LLMRunFrame()])
+        # Kick off the conversation. Default: a canned TTS greeting — the
+        # standard voice-product pattern that takes the LLM's variable TTFB
+        # (0.2-2.5s on Groq's free tier) off the first-audio path. The LLM
+        # handles everything from the first user utterance on.
+        # GREETING_MODE=llm restores the quickstart's LLM-generated greeting.
+        if os.environ.get("GREETING_MODE", "canned") == "canned":
+            await task.queue_frames([
+                TTSSpeakFrame("Hello! I'm your assistant. How can I help you today?")
+            ])
+        else:
+            context.add_message(
+                {"role": "developer", "content": "Say hello and briefly introduce yourself."}
+            )
+            await task.queue_frames([LLMRunFrame()])
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
