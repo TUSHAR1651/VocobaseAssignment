@@ -14,6 +14,9 @@ resource "google_compute_instance" "bot" {
   zone         = var.gcp_zone
   tags         = ["vocobase"]
 
+  # Resizing (machine_type change) stops and restarts the instance in place.
+  allow_stopping_for_update = true
+
   boot_disk {
     initialize_params {
       image = "ubuntu-os-cloud/ubuntu-2404-lts-amd64"
