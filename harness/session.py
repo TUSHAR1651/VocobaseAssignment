@@ -50,8 +50,13 @@ async def run_session(
     stop: asyncio.Event,
     rms_threshold: float = 300.0,
     first_audio_timeout: float = 150.0,
+    direct_offer_url: str | None = None,
 ) -> SessionResult:
-    """Start a session, wait for first audio, then hold until `stop` is set."""
+    """Start a session, wait for first audio, then hold until `stop` is set.
+
+    With direct_offer_url the dispatcher is skipped (local smoke testing
+    against a single bot); timing then starts at the offer POST.
+    """
     result = SessionResult(idx=idx, phase=phase)
     t0 = time.monotonic()
     pc = RTCPeerConnection()
@@ -62,11 +67,14 @@ async def run_session(
         async with aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=10)
         ) as http:
-            async with http.post(f"{dispatcher_url}/session") as resp:
-                if resp.status != 200:
-                    result.error = f"dispatcher {resp.status}: {await resp.text()}"
-                    return result
-                lease = await resp.json()
+            if direct_offer_url:
+                lease = {"slot": "direct", "offer_url": direct_offer_url}
+            else:
+                async with http.post(f"{dispatcher_url}/session") as resp:
+                    if resp.status != 200:
+                        result.error = f"dispatcher {resp.status}: {await resp.text()}"
+                        return result
+                    lease = await resp.json()
             result.slot = lease["slot"]
             result.events["dispatcher_s"] = round(time.monotonic() - t0, 3)
 
