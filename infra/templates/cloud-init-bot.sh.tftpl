@@ -1,9 +1,13 @@
 #!/bin/bash
-# cloud-init for a bot host: docker + N warm bot containers.
-# Every container is one conversation slot; --restart=always gives us the
+# GCP startup-script for a bot host: docker + N warm bot containers.
+# Runs as root on every boot; the marker file makes it first-boot-only
+# (containers themselves survive reboots via --restart=always).
+# Every container is one conversation slot; the restart policy gives us the
 # one-call lifecycle (call ends -> process exits -> restarts -> re-warms
 # off the caller's path).
 set -euxo pipefail
+
+[ -f /opt/vocobase-initialized ] && exit 0
 
 curl -fsSL https://get.docker.com | sh
 
@@ -23,7 +27,7 @@ chmod 600 /etc/bot.env
 
 docker pull "${bot_image}"
 
-for i in $(seq 1 ${slots_per_droplet}); do
+for i in $(seq 1 ${slots_per_vm}); do
   docker run -d \
     --name "bot-$i" \
     --restart always \
@@ -33,3 +37,5 @@ for i in $(seq 1 ${slots_per_droplet}); do
     --env-file /etc/bot.env \
     "${bot_image}"
 done
+
+touch /opt/vocobase-initialized

@@ -74,10 +74,10 @@ The layered picture, before vs. after this design:
 ## Architecture
 
 ```
-caller/harness ──POST /session──> dispatcher (:8000, droplet-1)
+caller/harness ──POST /session──> dispatcher (:8000, vm-1)
                                      │ polls /ready + /status (VPC, 1s)
                                      ▼
-             droplet-1 (s-4vcpu-8gb)          droplet-2 (s-4vcpu-8gb)
+             vm-1 (e2-standard-2, GCP)        vm-2 (e2-standard-2, GCP)
              bot-1..bot-10 containers          bot-1..bot-10 containers
              ports 8101-8110 (webrtc)          ports 8101-8110 (webrtc)
                    8201-8210 (control)               8201-8210 (control)
@@ -97,7 +97,7 @@ caller/harness ──POST /session──> dispatcher (:8000, droplet-1)
 | `dispatcher/` | FastAPI slot leaser — the only door callers walk through |
 | `harness/` | headless aiortc client: times POST-> first non-silent audio frame; burst runner |
 | `harness/check_provider_limits.py` | step-0 risk check: can the free tiers hold 20 concurrent connections? |
-| `infra/` | Terraform: 2 droplets, cloud-init (docker + 10 warm bots each), firewall, dispatcher provisioning |
+| `infra/` | Terraform (GCP): 2 VMs, startup-script (docker + 10 warm bots each), firewall, dispatcher provisioning |
 | `scripts/` | build/push images, local startup measurement, **teardown** |
 
 ## Runbook
@@ -116,10 +116,11 @@ cd harness && uv run check_provider_limits.py --n 20   # provider concurrency ri
 docker login ghcr.io -u <gh-user>       # PAT with write:packages
 ./scripts/build_and_push.sh <gh-user>   # then make the two packages public
 
-# 3. infra
+# 3. infra (GCP free trial; auth once via browser)
+gcloud auth application-default login
 cd infra && cp terraform.tfvars.example terraform.tfvars  # fill in
 terraform init && terraform apply       # outputs dispatcher_url
-# wait ~3-4 min for cloud-init + warmup, check: curl <dispatcher_url>/slots
+# wait ~3-4 min for startup-script + warmup, check: curl <dispatcher_url>/slots
 
 # 4. the section-5 test
 cd ../harness
@@ -136,13 +137,14 @@ uv run run_test.py --dispatcher <dispatcher_url>                        # the re
 
 ## Cost
 
-Prices from DigitalOcean's public pricing (verify at apply time):
+Prices from GCP's public pricing, us-central1 on-demand (verify at apply time; the
+free-trial credit makes actual spend $0):
 
 | | steady 10 concurrent | at 100 concurrent |
 |---|---|---|
-| VMs | 2 × s-4vcpu-8gb ≈ **$0.14/hr** (~$96/mo) | ~12 × s-4vcpu-8gb ≈ **$0.86/hr** |
-| per warm slot | ≈ $0.007/hr (20 slots share 2 VMs) | same slope |
-| idle share (10 spare slots) | ≈ $0.07/hr | policy choice (e.g. 10-15 spares ≈ $0.07-0.11/hr) |
+| VMs | 2 × e2-standard-2 ≈ **$0.134/hr** (~$98/mo list) | ~12 × e2-standard-2 ≈ **$0.80/hr** |
+| per warm slot | ≈ $0.0067/hr (20 slots share 2 VMs) | same slope |
+| idle share (10 spare slots) | ≈ $0.067/hr | policy choice (e.g. 10-15 spares ≈ $0.07-0.10/hr) |
 
 Reference point: a dedicated 1 vCPU / 2 GB Fargate task is ≈ $0.049/hr, so ten dedicated
 warm spares alone cost ≈ $0.49/hr — more than five times our entire 20-slot fleet.
@@ -152,14 +154,14 @@ warm spares alone cost ≈ $0.49/hr — more than five times our entire 20-slot 
 ## What breaks first
 
 1. **A burst larger than the free-warm pool.** Refill has two speeds: container restart on an
-   existing VM (~20-30s, off-path) and adding a VM (~90s+, Terraform). A second 10-session
-   burst inside that window hits the dispatcher's honest 503. Same cliff as the original
-   design — pushed further out and ~10× cheaper to push further still.
+   existing VM (~15-30s, off-path) and adding a VM (~90s+, Terraform `vm_count`). A second
+   10-session burst inside that window hits the dispatcher's honest 503. Same cliff as the
+   original design — pushed further out and ~10× cheaper to push further still.
 2. **Provider free-tier concurrency caps** — the walls belong to Deepgram/Cartesia/OpenAI,
    not our infra; measured by `check_provider_limits.py`.
 3. **Dispatcher is a SPOF** (single process, in-memory state). Fine for the assignment;
    production wants leases in Redis and 2 replicas behind a load balancer.
-4. **Droplet blast radius:** one VM dying takes 10 slots at once.
+4. **VM blast radius:** one VM dying takes 10 slots at once.
 
 ## With more time
 

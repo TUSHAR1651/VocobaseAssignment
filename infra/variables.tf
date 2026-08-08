@@ -1,31 +1,40 @@
-variable "do_token" {
-  description = "DigitalOcean personal access token"
+variable "gcp_project" {
+  description = "GCP project id (top bar of console.cloud.google.com)"
   type        = string
-  sensitive   = true
 }
 
-variable "region" {
-  description = "DO region. nyc3 keeps RTT to Deepgram/OpenAI/Cartesia (US-hosted) low; the trade-off is a longer WebRTC handshake from a non-US harness."
+variable "gcp_region" {
+  description = "us-central1 keeps RTT to Deepgram/Groq/Cartesia (US-hosted) low"
   type        = string
-  default     = "nyc3"
+  default     = "us-central1"
 }
 
-variable "droplet_size" {
-  description = "Droplet size for bot hosts. s-4vcpu-8gb ≈ $0.071/hr; use s-2vcpu-4gb if measured memory allows."
-  type        = string
-  default     = "s-4vcpu-8gb"
+variable "gcp_zone" {
+  type    = string
+  default = "us-central1-a"
 }
 
-variable "droplet_count" {
+variable "machine_type" {
+  description = "e2-standard-2 = 2 vCPU / 8 GB ≈ $0.067/hr — free under the trial credit"
+  type        = string
+  default     = "e2-standard-2"
+}
+
+variable "vm_count" {
   description = "Number of bot host VMs (the slow ~90s scaling path — always behind the pool)"
   type        = number
   default     = 2
 }
 
-variable "slots_per_droplet" {
+variable "slots_per_vm" {
   description = "Warm bot containers per VM"
   type        = number
   default     = 10
+}
+
+variable "ssh_user" {
+  type    = string
+  default = "ubuntu"
 }
 
 variable "ssh_public_key_path" {
@@ -36,12 +45,6 @@ variable "ssh_public_key_path" {
 variable "ssh_private_key_path" {
   type    = string
   default = "~/.ssh/id_ed25519"
-}
-
-variable "ssh_source_cidr" {
-  description = "CIDR allowed to SSH (tighten to your-ip/32)"
-  type        = string
-  default     = "0.0.0.0/0"
 }
 
 variable "bot_image" {
@@ -72,6 +75,11 @@ variable "deepgram_api_key" {
   sensitive = true
 }
 
+variable "cartesia_api_key" {
+  type      = string
+  sensitive = true
+}
+
 variable "groq_api_key" {
   description = "Groq free-tier key; when set the bot uses Groq as its LLM"
   type        = string
@@ -90,9 +98,4 @@ variable "openai_api_key" {
   type        = string
   default     = ""
   sensitive   = true
-}
-
-variable "cartesia_api_key" {
-  type      = string
-  sensitive = true
 }

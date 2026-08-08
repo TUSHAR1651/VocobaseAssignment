@@ -1,73 +1,88 @@
-resource "digitalocean_ssh_key" "main" {
-  name       = "vocobase-assignment"
-  public_key = file(pathexpand(var.ssh_public_key_path))
-}
+# Bot host VMs. GCP runs metadata startup-script as root on first boot;
+# the script installs docker and launches the warm bot containers.
+resource "google_compute_instance" "bot" {
+  count        = var.vm_count
+  name         = "vocobase-bot-${count.index + 1}"
+  machine_type = var.machine_type
+  zone         = var.gcp_zone
+  tags         = ["vocobase"]
 
-resource "digitalocean_droplet" "bot" {
-  count    = var.droplet_count
-  name     = "vocobase-bot-${count.index + 1}"
-  region   = var.region
-  size     = var.droplet_size
-  image    = "ubuntu-24-04-x64"
-  ssh_keys = [digitalocean_ssh_key.main.fingerprint]
-  tags     = ["vocobase"]
+  boot_disk {
+    initialize_params {
+      image = "ubuntu-os-cloud/ubuntu-2404-lts-amd64"
+      size  = 30
+    }
+  }
 
-  user_data = templatefile("${path.module}/templates/cloud-init-bot.sh.tftpl", {
-    ghcr_user         = var.ghcr_user
-    ghcr_token        = var.ghcr_token
-    bot_image         = var.bot_image
-    slots_per_droplet = var.slots_per_droplet
-    deepgram_api_key  = var.deepgram_api_key
-    cartesia_api_key  = var.cartesia_api_key
-    groq_api_key      = var.groq_api_key
-    llm_model         = var.llm_model
-    openai_api_key    = var.openai_api_key
-  })
+  network_interface {
+    network = "default"
+    access_config {} # ephemeral public IP
+  }
+
+  metadata = {
+    ssh-keys = "${var.ssh_user}:${file(pathexpand(var.ssh_public_key_path))}"
+    startup-script = templatefile("${path.module}/templates/cloud-init-bot.sh.tftpl", {
+      ghcr_user        = var.ghcr_user
+      ghcr_token       = var.ghcr_token
+      bot_image        = var.bot_image
+      slots_per_vm     = var.slots_per_vm
+      deepgram_api_key = var.deepgram_api_key
+      cartesia_api_key = var.cartesia_api_key
+      groq_api_key     = var.groq_api_key
+      llm_model        = var.llm_model
+      openai_api_key   = var.openai_api_key
+    })
+  }
 }
 
 locals {
-  # The dispatcher's world: every slot on every droplet.
-  # Control goes over the VPC (private IPs); callers' WebRTC offers go to
+  # The dispatcher's world: every slot on every VM.
+  # Control goes over the VPC's internal IPs; callers' WebRTC offers go to
   # the public IPs.
   slots = flatten([
-    for di, d in digitalocean_droplet.bot : [
-      for s in range(1, var.slots_per_droplet + 1) : {
-        id          = "vm${di + 1}-s${s}"
-        control_url = "http://${d.ipv4_address_private}:${8200 + s}"
-        offer_url   = "http://${d.ipv4_address}:${8100 + s}/api/offer"
+    for vi, vm in google_compute_instance.bot : [
+      for s in range(1, var.slots_per_vm + 1) : {
+        id          = "vm${vi + 1}-s${s}"
+        control_url = "http://${vm.network_interface[0].network_ip}:${8200 + s}"
+        offer_url   = "http://${vm.network_interface[0].access_config[0].nat_ip}:${8100 + s}/api/offer"
       }
     ]
   ])
+  vm1_public_ip = google_compute_instance.bot[0].network_interface[0].access_config[0].nat_ip
 }
 
-# Dispatcher lives on droplet 1. It needs the full slot map, which only
-# exists after every droplet has an IP — hence a provisioner step rather
-# than cloud-init.
+# Dispatcher lives on VM 1. It needs the full slot map, which only exists
+# after every VM has an IP — hence a provisioner step rather than the
+# startup script.
 resource "terraform_data" "dispatcher" {
   triggers_replace = [jsonencode(local.slots), var.dispatcher_image]
 
   connection {
     type        = "ssh"
-    host        = digitalocean_droplet.bot[0].ipv4_address
-    user        = "root"
+    host        = local.vm1_public_ip
+    user        = var.ssh_user
     private_key = file(pathexpand(var.ssh_private_key_path))
   }
 
   provisioner "remote-exec" {
-    inline = ["cloud-init status --wait || true", "mkdir -p /etc/dispatcher"]
+    inline = [
+      "timeout 600 bash -c 'until [ -f /opt/vocobase-initialized ]; do sleep 5; done'",
+      "sudo mkdir -p /etc/dispatcher",
+    ]
   }
 
   provisioner "file" {
     content     = jsonencode(local.slots)
-    destination = "/etc/dispatcher/slots.json"
+    destination = "/tmp/slots.json"
   }
 
   provisioner "remote-exec" {
     inline = [
-      "docker rm -f dispatcher || true",
-      "docker pull ${var.dispatcher_image}",
+      "sudo mv /tmp/slots.json /etc/dispatcher/slots.json",
+      "sudo docker rm -f dispatcher || true",
+      "sudo docker pull ${var.dispatcher_image}",
       join(" ", [
-        "docker run -d --name dispatcher --restart always",
+        "sudo docker run -d --name dispatcher --restart always",
         "-p 8000:8000",
         "-v /etc/dispatcher:/etc/dispatcher:ro",
         "-e SLOTS_FILE=/etc/dispatcher/slots.json",
@@ -77,56 +92,36 @@ resource "terraform_data" "dispatcher" {
   }
 }
 
-resource "digitalocean_firewall" "vocobase" {
-  name = "vocobase-assignment"
-  tags = ["vocobase"]
+# ---- firewall (default network) ----------------------------------------
 
-  inbound_rule {
-    protocol         = "tcp"
-    port_range       = "22"
-    source_addresses = [var.ssh_source_cidr]
+# Public: SSH, dispatcher API, WebRTC signaling + media.
+resource "google_compute_firewall" "vocobase_external" {
+  name    = "vocobase-external"
+  network = "default"
+
+  allow {
+    protocol = "tcp"
+    ports    = ["22", "8000", "8101-8110"]
   }
-
-  # dispatcher API (harness entry point)
-  inbound_rule {
-    protocol         = "tcp"
-    port_range       = "8000"
-    source_addresses = ["0.0.0.0/0", "::/0"]
-  }
-
-  # WebRTC signaling (/api/offer on each slot)
-  inbound_rule {
-    protocol         = "tcp"
-    port_range       = "8101-8110"
-    source_addresses = ["0.0.0.0/0", "::/0"]
+  allow {
+    protocol = "udp"
+    ports    = ["1024-65535"]
   }
 
-  # slot control endpoints: droplet-to-droplet only
-  inbound_rule {
-    protocol    = "tcp"
-    port_range  = "8201-8210"
-    source_tags = ["vocobase"]
+  source_ranges = ["0.0.0.0/0"]
+  target_tags   = ["vocobase"]
+}
+
+# Slot control endpoints: VM-to-VM only.
+resource "google_compute_firewall" "vocobase_control" {
+  name    = "vocobase-control-internal"
+  network = "default"
+
+  allow {
+    protocol = "tcp"
+    ports    = ["8201-8210"]
   }
 
-  # WebRTC media (ICE/SRTP over ephemeral UDP)
-  inbound_rule {
-    protocol         = "udp"
-    port_range       = "1024-65535"
-    source_addresses = ["0.0.0.0/0", "::/0"]
-  }
-
-  outbound_rule {
-    protocol              = "tcp"
-    port_range            = "1-65535"
-    destination_addresses = ["0.0.0.0/0", "::/0"]
-  }
-  outbound_rule {
-    protocol              = "udp"
-    port_range            = "1-65535"
-    destination_addresses = ["0.0.0.0/0", "::/0"]
-  }
-  outbound_rule {
-    protocol              = "icmp"
-    destination_addresses = ["0.0.0.0/0", "::/0"]
-  }
+  source_tags = ["vocobase"]
+  target_tags = ["vocobase"]
 }
