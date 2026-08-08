@@ -11,6 +11,13 @@ set -euxo pipefail
 
 curl -fsSL https://get.docker.com | sh
 
+# Authenticate docker to this project's Artifact Registry using the VM's
+# metadata-server access token (no long-lived credentials on the box).
+TOKEN=$(curl -s -H "Metadata-Flavor: Google" \
+  "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token" \
+  | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
+echo "$TOKEN" | docker login -u oauth2accesstoken --password-stdin "${registry_host}"
+
 %{ if ghcr_token != "" ~}
 echo "${ghcr_token}" | docker login ghcr.io -u "${ghcr_user}" --password-stdin
 %{ endif ~}

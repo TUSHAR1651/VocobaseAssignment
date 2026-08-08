@@ -1,3 +1,10 @@
+# Image registry: everything lives (and dies) with this project.
+resource "google_artifact_registry_repository" "vocobase" {
+  location      = var.gcp_region
+  repository_id = "vocobase"
+  format        = "DOCKER"
+}
+
 # Bot host VMs. GCP runs metadata startup-script as root on first boot;
 # the script installs docker and launches the warm bot containers.
 resource "google_compute_instance" "bot" {
@@ -19,9 +26,18 @@ resource "google_compute_instance" "bot" {
     access_config {} # ephemeral public IP
   }
 
+  # Default compute service account with cloud-platform scope: lets the VM
+  # pull from this project's Artifact Registry via a metadata access token.
+  service_account {
+    scopes = ["cloud-platform"]
+  }
+
+  depends_on = [google_artifact_registry_repository.vocobase]
+
   metadata = {
     ssh-keys = "${var.ssh_user}:${file(pathexpand(var.ssh_public_key_path))}"
     startup-script = templatefile("${path.module}/templates/cloud-init-bot.sh.tftpl", {
+      registry_host    = "${var.gcp_region}-docker.pkg.dev"
       ghcr_user        = var.ghcr_user
       ghcr_token       = var.ghcr_token
       bot_image        = var.bot_image
