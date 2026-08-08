@@ -1,0 +1,2 @@
+idx,phase,slot,t_first_audio_s,error,events
+1,steady,vm1-s2,,no audio within 150.0s,"{""dispatcher_s"": 0.573, ""answer_s"": 1.274}"

@@ -140,6 +140,23 @@ from pipecat.transports.daily.transport import DailyParams
 
 _T["imports_done"] = time.time()
 
+# The pipecat dev runner builds its WebRTC handler with no ICE servers, so
+# behind 1:1 NAT (GCP VMs) the bot only advertises its internal 10.x address
+# and media never flows. Default a STUN server so it also offers its public
+# (server-reflexive) candidate.
+from aiortc import RTCIceServer as _RTCIceServer
+from pipecat.transports.smallwebrtc import request_handler as _srh
+
+_orig_handler_init = _srh.SmallWebRTCRequestHandler.__init__
+
+
+def _handler_init_with_stun(self, *args, **kwargs):
+    kwargs.setdefault("ice_servers", [_RTCIceServer(urls="stun:stun.l.google.com:19302")])
+    _orig_handler_init(self, *args, **kwargs)
+
+
+_srh.SmallWebRTCRequestHandler.__init__ = _handler_init_with_stun
+
 # --- VAD model into memory now, not at call time -------------------------
 STATE["phase"] = "loading VAD model"
 WARM_VAD = SileroVADAnalyzer()
