@@ -76,8 +76,9 @@ caller/harness ──POST /session──> dispatcher (:8000, droplet-1)
 ## Runbook
 
 ```bash
-# 0. one-time
-brew install terraform
+# 0. one-time — terraform (brew-core no longer ships it; grab the binary)
+curl -sLO "https://releases.hashicorp.com/terraform/1.15.8/terraform_1.15.8_darwin_arm64.zip" \
+  && unzip -oq terraform_1.15.8_darwin_arm64.zip terraform && mv terraform ~/.local/bin/
 cp bot/env.example bot/.env             # fill the 3 API keys
 cd harness && uv run check_provider_limits.py --n 20   # provider concurrency risk check
 
