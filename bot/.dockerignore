@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+bot_original.py
+pcc-deploy.toml
+README.md

@@ -1,0 +1,10 @@
+[project]
+name = "vocobase-harness"
+version = "0.1.0"
+description = "Headless WebRTC test harness: times request -> first bot audio"
+requires-python = ">=3.12"
+dependencies = [
+    "aiortc>=1.9",
+    "aiohttp>=3.10",
+    "numpy>=1.26",
+]

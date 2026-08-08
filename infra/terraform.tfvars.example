@@ -1,0 +1,16 @@
+# Copy to terraform.tfvars (gitignored) and fill in. NEVER commit real values.
+
+do_token         = "dop_v1_..."
+bot_image        = "ghcr.io/YOUR_GH_USER/vocobase-bot:latest"
+dispatcher_image = "ghcr.io/YOUR_GH_USER/vocobase-dispatcher:latest"
+
+deepgram_api_key = "..."
+openai_api_key   = "sk-..."
+cartesia_api_key = "..."
+
+# Only if the GHCR images are private:
+# ghcr_user  = "YOUR_GH_USER"
+# ghcr_token = "ghp_... (read:packages only)"
+
+# Tighten SSH if you like:
+# ssh_source_cidr = "YOUR_IP/32"

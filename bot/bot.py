@@ -4,37 +4,123 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Pipecat Quickstart Example.
+"""Warm-slot variant of the Pipecat quickstart bot (Vocobase assignment).
 
-The example runs a simple voice AI bot that you can connect to using your
-browser and speak with it. You can also deploy this bot to Pipecat Cloud.
+Changes vs. bot_original.py:
 
-Required AI services:
-- Deepgram (Speech-to-Text)
-- OpenAI (LLM)
-- Cartesia (Text-to-Speech)
+1. Staged, timestamped warmup — every expensive step (pipecat imports, VAD
+   model load, provider TLS pre-warm) happens at process start and is timed,
+   so the startup breakdown is measurable, not guessed.
+2. A tiny sidecar control server (stdlib, port CONTROL_PORT, default 7861):
+     GET /ready   -> 200 only when this slot could speak within ~2s, else 503
+     GET /status  -> JSON {ready, busy, calls, phase, timings}
+   The dispatcher only ever routes calls to slots whose /ready is 200.
+3. One-container-one-conversation lifecycle: after its single call ends the
+   process exits (EXIT_AFTER_CALL=1, the default); docker's restart policy
+   brings it back and it re-warms off the caller's path.
 
-Run the bot using::
+Run locally (multi-call dev mode)::
 
-    uv run bot.py
+    EXIT_AFTER_CALL=0 uv run bot.py
 """
 
+import json
 import os
+import socket
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# --- timing bookkeeping starts before anything heavy ---------------------
+_T: dict = {"py_start": time.time()}
+_EXEC_TS = os.environ.get("BOT_EXEC_TS")
+if _EXEC_TS:
+    _T["exec"] = float(_EXEC_TS)
 
 from dotenv import load_dotenv
 from loguru import logger
 
-print("🚀 Starting Pipecat bot...")
-print("⏳ Loading models and imports (20 seconds, first run only)\n")
+load_dotenv(override=True)
 
-logger.info("Loading Silero VAD model...")
+CONTROL_PORT = int(os.environ.get("CONTROL_PORT", "7861"))
+RUNNER_PORT = int(os.environ.get("RUNNER_PORT", "7860"))
+EXIT_AFTER_CALL = os.environ.get("EXIT_AFTER_CALL", "1") == "1"
+
+STATE = {
+    "ready": False,
+    "busy": False,
+    "calls": 0,
+    "phase": "importing",
+    "prewarm": {},
+}
+
+
+def _timings() -> dict:
+    """Stage durations in seconds, derived from raw timestamps."""
+    out = {}
+    if "exec" in _T:
+        out["exec_to_interpreter"] = _T["py_start"] - _T["exec"]
+    pairs = [
+        ("pipecat_core_import", "py_start", "silero_imported"),
+        ("pipeline_imports", "silero_imported", "imports_done"),
+        ("vad_model_load", "imports_done", "vad_ready"),
+        ("provider_tls_prewarm", "vad_ready", "tls_warm"),
+        ("runner_http_up", "tls_warm", "runner_up"),
+    ]
+    for name, a, b in pairs:
+        if a in _T and b in _T:
+            out[name] = round(_T[b] - _T[a], 3)
+    if "runner_up" in _T:
+        start = _T.get("exec", _T["py_start"])
+        out["total_to_ready"] = round(_T["runner_up"] - start, 3)
+    return out
+
+
+# --- control sidecar (starts immediately, reports warmup progress) -------
+class _ControlHandler(BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802
+        if self.path == "/ready":
+            ok = STATE["ready"] and not STATE["busy"]
+            body = b"ok" if ok else b"unavailable"
+            self.send_response(200 if ok else 503)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/status":
+            payload = json.dumps({**STATE, "timings": _timings()}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def log_message(self, *args):  # silence per-request logging
+        pass
+
+
+def _start_control_server():
+    server = ThreadingHTTPServer(("0.0.0.0", CONTROL_PORT), _ControlHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    logger.info(f"Control server on :{CONTROL_PORT} (/ready, /status)")
+
+
+_start_control_server()
+
+# --- the expensive part: import pipecat (measured) -----------------------
+logger.info("warmup: importing pipecat core (the slow part)...")
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 
-logger.info("✅ Silero VAD model loaded")
+_T["silero_imported"] = time.time()
 
 from pipecat.frames.frames import LLMRunFrame
 
-logger.info("Loading pipeline components...")
+STATE["phase"] = "importing pipeline components"
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
@@ -51,9 +137,66 @@ from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.transports.daily.transport import DailyParams
 
-logger.info("✅ All components loaded successfully!")
+_T["imports_done"] = time.time()
 
-load_dotenv(override=True)
+# --- VAD model into memory now, not at call time -------------------------
+STATE["phase"] = "loading VAD model"
+WARM_VAD = SileroVADAnalyzer()
+_VAD_HANDED_OUT = False
+_T["vad_ready"] = time.time()
+
+
+def _take_vad() -> "SileroVADAnalyzer":
+    """First call gets the pre-warmed analyzer; later calls (dev mode only,
+    EXIT_AFTER_CALL=0) get a fresh one so stream state never leaks."""
+    global _VAD_HANDED_OUT
+    if not _VAD_HANDED_OUT:
+        _VAD_HANDED_OUT = True
+        return WARM_VAD
+    return SileroVADAnalyzer()
+
+
+# --- provider TLS pre-warm + readiness flip (background) -----------------
+_PREWARM_TARGETS = [
+    ("deepgram", "https://api.deepgram.com/v1/projects",
+     {"Authorization": f"Token {os.getenv('DEEPGRAM_API_KEY', '')}"}),
+    ("openai", "https://api.openai.com/v1/models",
+     {"Authorization": f"Bearer {os.getenv('OPENAI_API_KEY', '')}"}),
+    ("cartesia", "https://api.cartesia.ai/",
+     {"X-API-Key": os.getenv("CARTESIA_API_KEY", "")}),
+]
+
+
+def _prewarm_then_ready():
+    STATE["phase"] = "pre-warming provider TLS"
+    for name, url, headers in _PREWARM_TARGETS:
+        t0 = time.time()
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                STATE["prewarm"][name] = {"ms": round((time.time() - t0) * 1000), "http": resp.status}
+        except urllib.error.HTTPError as e:
+            # 4xx still did DNS + TCP + TLS — that's the warmth we wanted
+            STATE["prewarm"][name] = {"ms": round((time.time() - t0) * 1000), "http": e.code}
+        except Exception as e:
+            STATE["prewarm"][name] = {"ms": round((time.time() - t0) * 1000), "error": str(e)[:80]}
+    _T["tls_warm"] = time.time()
+
+    STATE["phase"] = "waiting for runner HTTP"
+    while True:
+        try:
+            with socket.create_connection(("127.0.0.1", RUNNER_PORT), timeout=1):
+                break
+        except OSError:
+            time.sleep(0.2)
+    _T["runner_up"] = time.time()
+    STATE["phase"] = "ready"
+    STATE["ready"] = True
+    logger.info(f"WARMUP COMPLETE — slot is hot. breakdown: {json.dumps(_timings())}")
+    logger.info(f"prewarm results: {json.dumps(STATE['prewarm'])}")
+
+
+threading.Thread(target=_prewarm_then_ready, daemon=True).start()
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
@@ -78,7 +221,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
     context = LLMContext()
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
-        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+        user_params=LLMUserAggregatorParams(vad_analyzer=_take_vad()),
     )
 
     pipeline = Pipeline(
@@ -103,7 +246,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
-        logger.info(f"Client connected")
+        logger.info(f"Client connected (call #{STATE['calls']})")
         # Kick off the conversation.
         context.add_message(
             {"role": "developer", "content": "Say hello and briefly introduce yourself."}
@@ -122,6 +265,9 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point for the bot starter."""
+    # This slot is taken the moment the runner hands us a connection.
+    STATE["busy"] = True
+    STATE["calls"] += 1
 
     transport_params = {
         "daily": lambda: DailyParams(
@@ -134,9 +280,16 @@ async def bot(runner_args: RunnerArguments):
         ),
     }
 
-    transport = await create_transport(runner_args, transport_params)
-
-    await run_bot(transport, runner_args)
+    try:
+        transport = await create_transport(runner_args, transport_params)
+        await run_bot(transport, runner_args)
+    finally:
+        STATE["busy"] = False
+        if EXIT_AFTER_CALL:
+            # One container, one conversation: exit and let the platform
+            # restart us; we re-warm off the caller's path.
+            logger.info("Call ended — exiting so the slot restarts fresh")
+            threading.Timer(1.0, os._exit, args=(0,)).start()
 
 
 if __name__ == "__main__":

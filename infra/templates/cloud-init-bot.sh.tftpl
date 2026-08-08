@@ -1,0 +1,33 @@
+#!/bin/bash
+# cloud-init for a bot host: docker + N warm bot containers.
+# Every container is one conversation slot; --restart=always gives us the
+# one-call lifecycle (call ends -> process exits -> restarts -> re-warms
+# off the caller's path).
+set -euxo pipefail
+
+curl -fsSL https://get.docker.com | sh
+
+%{ if ghcr_token != "" ~}
+echo "${ghcr_token}" | docker login ghcr.io -u "${ghcr_user}" --password-stdin
+%{ endif ~}
+
+cat > /etc/bot.env <<'EOF'
+DEEPGRAM_API_KEY=${deepgram_api_key}
+OPENAI_API_KEY=${openai_api_key}
+CARTESIA_API_KEY=${cartesia_api_key}
+EXIT_AFTER_CALL=1
+EOF
+chmod 600 /etc/bot.env
+
+docker pull "${bot_image}"
+
+for i in $(seq 1 ${slots_per_droplet}); do
+  docker run -d \
+    --name "bot-$i" \
+    --restart always \
+    --memory 600m \
+    -p "$((8100 + i)):7860" \
+    -p "$((8200 + i)):7861" \
+    --env-file /etc/bot.env \
+    "${bot_image}"
+done
