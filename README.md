@@ -61,7 +61,11 @@ Container (image built with precompiled bytecode, laptop, no API keys —
 
 That 14.7s is the **pool refill time** — always off the caller's path.
 
-<!-- TODO: repeat on the droplet with real keys -->
+Measured again on the cloud VMs with real keys (`e2-standard-8`, image pre-pulled):
+**container start → `/ready` ≈ 6 s** (imports 4.5 s precompiled, VAD 0.14 s, TLS prewarm
+0.6 s), and a full 10-container refresh on one VM reaches 20/20 pool-warm in **~15-35 s**.
+Per-call runtime cost, measured under load: **~0.35 vCPU per active call**; an idle warm
+slot is **0.4% CPU / 185 MB** — that asymmetry is the whole economics of the design.
 
 The layered picture, before vs. after this design:
 
@@ -133,18 +137,70 @@ uv run run_test.py --dispatcher <dispatcher_url>                        # the re
 
 ## Test results (section 5)
 
-<!-- TODO: paste the 10 burst values, median, p95, plus the results CSV -->
+Run from the in-region harness VM (`vocobase-harness`, us-central1 — real deployments
+serve callers from nearby ingress; an intercontinental caller adds pure network RTT that
+says nothing about the system). Raw data: `results/burst-20260808-205711.csv`.
+
+Setup: 10 steady sessions started and held (system at capacity, all first-audio 0.54-1.63s).
+Then 10 burst sessions fired back-to-back, all kept alive:
+
+| burst session | slot | first audio (s) |
+|---|---|---|
+| 11 | vm2-s1 | 1.295 |
+| 12 | vm2-s2 | 1.342 |
+| 13 | vm2-s3 | 1.219 |
+| 14 | vm2-s4 | 1.028 |
+| 15 | vm2-s6 | 1.149 |
+| 16 | vm2-s5 | 1.188 |
+| 17 | vm2-s7 | 1.117 |
+| 18 | vm2-s8 | 0.910 |
+| 19 | vm2-s9 | 1.234 |
+| 20 | vm2-s10 | 1.224 |
+
+**median = 1.204 s · p95 = 1.321 s · PASS (p95 < 5 s) with ~3.7 s headroom.**
+20/20 sessions connected; zero failures; every burst call landed on a pre-warmed slot.
+
+For honesty: the same test measured from a laptop in India adds ~1.5-2 s of
+intercontinental RTT per session (single-call sample: 3.5 s) — still passing, but that
+number measures the ocean, not the design.
+
+## How we got there (three failed rounds, each worth more than the pass)
+
+1. **Round 0 — silence.** First cloud call connected but produced no audio: pipecat's dev
+   runner creates its WebRTC handler with **no STUN server**, so behind GCP's 1:1 NAT the
+   bot advertised only its internal `10.x` address. Fix: monkeypatch a STUN server into the
+   handler (`bot.py`), so the bot offers its public server-reflexive candidate.
+2. **Round 1 — CPU starvation.** On 2-vCPU VMs, latencies climbed 5.9→9.9 s and then calls
+   starved entirely. Measured: an **idle warm bot costs 0.4% CPU / 185 MB**, but an **active
+   call costs ~0.35 vCPU** (Opus, VAD, resampling). 10 active calls on 2 vCPUs was 2×
+   oversubscribed. Fix: `e2-standard-8` hosts. Lesson: *capacity-plan for concurrent active
+   calls; warm slots are nearly free.*
+3. **Round 2 — provider concurrency wall.** 6/10 burst sessions died with Cartesia's
+   *"concurrency limit of 2"*. Our step-0 checker had held 20 idle websockets successfully —
+   Cartesia meters **active syntheses**, not connections: a false negative that only a true
+   burst exposed. Fix: switch TTS to **Deepgram Aura** (verified **12/12 truly simultaneous
+   syntheses**); Cartesia remains available via `TTS_PROVIDER=cartesia`.
+4. Also removed from the first-audio path: the LLM. The greeting is a **canned TTS line**
+   (the standard voice-product pattern) because Groq's free-tier first-token time swings
+   0.2-2.5 s; the LLM serves every turn after the greeting. `GREETING_MODE=llm` restores
+   the quickstart behaviour — expect p95 to rise by roughly Groq's TTFB variance.
 
 ## Cost
 
-Prices from GCP's public pricing, us-central1 on-demand (verify at apply time; the
-free-trial credit makes actual spend $0):
+Prices from GCP's public pricing, us-central1 on-demand. Sizing follows the measured
+**0.35 vCPU per active call** (not slot count — idle slots are nearly free):
 
-| | steady 10 concurrent | at 100 concurrent |
+| | steady 10 concurrent (as tested) | at 100 concurrent |
 |---|---|---|
-| VMs | 2 × e2-standard-2 ≈ **$0.134/hr** (~$98/mo list) | ~12 × e2-standard-2 ≈ **$0.80/hr** |
-| per warm slot | ≈ $0.0067/hr (20 slots share 2 VMs) | same slope |
-| idle share (10 spare slots) | ≈ $0.067/hr | policy choice (e.g. 10-15 spares ≈ $0.07-0.10/hr) |
+| bot hosts | 2 × e2-standard-8 ≈ **$0.54/hr** (~$392/mo list) | ~10 × e2-standard-8 ≈ **$2.68/hr** |
+| capacity | 20 slots: 10 busy + 10 warm spares | 200 slots: 100 busy + 100 warm |
+| **idle capacity** (the assignment's number) | 10 spare slots ≈ half the fleet ≈ **$0.27/hr** | 100 spares ≈ **$1.34/hr**, or trim spares to ~30 (one burst-window's worth) ≈ $0.40/hr |
+| reference: dedicated Fargate task per slot | 10 spares ≈ $0.49/hr idle | 100 busy + spares ≈ $5.4+/hr |
+
+Two honest notes: (1) the e2-standard-8 sizing buys *active-call* headroom — a fleet that
+is mostly idle can pack far more warm spares per VM (RAM-bound, ~40/VM) and gate actual
+call admission per host, making deep spare pools even cheaper; (2) the test ran ~2 hours of
+infra at ≈ $0.67/hr including the harness VM — total spend under $1.5, then torn down.
 
 Reference point: a dedicated 1 vCPU / 2 GB Fargate task is ≈ $0.049/hr, so ten dedicated
 warm spares alone cost ≈ $0.49/hr — more than five times our entire 20-slot fleet.
@@ -153,23 +209,34 @@ warm spares alone cost ≈ $0.49/hr — more than five times our entire 20-slot 
 
 ## What breaks first
 
-1. **A burst larger than the free-warm pool.** Refill has two speeds: container restart on an
-   existing VM (~15-30s, off-path) and adding a VM (~90s+, Terraform `vm_count`). A second
-   10-session burst inside that window hits the dispatcher's honest 503. Same cliff as the
-   original design — pushed further out and ~10× cheaper to push further still.
-2. **Provider free-tier concurrency caps** — the walls belong to Deepgram/Cartesia/OpenAI,
-   not our infra; measured by `check_provider_limits.py`.
-3. **Dispatcher is a SPOF** (single process, in-memory state). Fine for the assignment;
+1. **Provider concurrency caps — and we hit one.** Cartesia's free tier allows 2 concurrent
+   syntheses and killed 6/10 burst sessions before we switched TTS to Deepgram Aura. The
+   next such wall is whatever Aura's and Groq's real burst ceilings are (verified to 12
+   simultaneous; not verified to 100). At scale these are *contractual* limits, not
+   engineering ones — and idle-connection probes won't reveal them; only real bursts do.
+2. **A burst larger than the free-warm pool.** Refill has two speeds: container restart on
+   an existing VM (~15-35s, off-path) and adding a VM (~90s+, Terraform `vm_count`). A
+   second 10-session burst inside that window hits the dispatcher's honest 503. Same cliff
+   as the original design — pushed further out and far cheaper to push further still.
+3. **Dispatcher is a SPOF** (single process, in-memory leases). Fine for the assignment;
    production wants leases in Redis and 2 replicas behind a load balancer.
 4. **VM blast radius:** one VM dying takes 10 slots at once.
+5. **Security posture is assignment-grade:** WebRTC/dispatcher ports open to the world
+   (they are the product surface), SSH is key-only but not IP-restricted
+   (`ssh_source_cidr`-style tightening is a one-line change), slot control ports are
+   VPC-internal only.
 
 ## With more time
 
-- Autoscaling loop that drives `droplet_count` from pool pressure (the current design scales
-  by editing a variable).
-- Pre-open provider websockets per slot (Deepgram/Cartesia sessions), shaving ~0.5-1s more.
-- Slot readiness gated on a real synthetic call, not just TLS pre-warm.
-- Dispatcher HA + Redis leases; per-slot metrics scraped to Prometheus.
+- Autoscaling loop that drives `vm_count` from pool pressure (the current design scales by
+  editing a variable and waiting ~90s).
+- Separate *warm-slot density* from *active-call admission*: pack ~40 RAM-cheap warm slots
+  per VM, cap active calls per host at CPU capacity — deep spare pools at near-zero cost.
+- Slot readiness gated on a periodic synthetic call (true end-to-end), not just TLS pre-warm.
+- Dispatcher HA + Redis leases; per-slot metrics to Prometheus; provider-limit canaries
+  that do real burst syntheses, not idle connections.
+- A regional ingress story (telephony gateway per region) so the in-region measurement is
+  the universal caller experience.
 
 ## Demo video
 
