@@ -1,0 +1,4 @@
+idx,phase,slot,t_first_audio_s,error,events
+1,steady,vm1-s1,4.353,,"{""dispatcher_s"": 0.53, ""answer_s"": 1.348}"
+2,steady,vm1-s2,,no audio within 150.0s,"{""dispatcher_s"": 0.513, ""answer_s"": 1.318}"
+3,steady,vm1-s3,4.099,,"{""dispatcher_s"": 0.548, ""answer_s"": 1.508}"

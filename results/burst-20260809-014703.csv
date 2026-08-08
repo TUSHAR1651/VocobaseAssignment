@@ -1,0 +1,2 @@
+idx,phase,slot,t_first_audio_s,error,events
+1,steady,vm1-s1,3.497,,"{""dispatcher_s"": 0.547, ""answer_s"": 1.273}"

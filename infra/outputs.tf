@@ -7,6 +7,10 @@ output "vm_ips" {
   value = [for vm in google_compute_instance.bot : vm.network_interface[0].access_config[0].nat_ip]
 }
 
+output "harness_ip" {
+  value = google_compute_instance.harness.network_interface[0].access_config[0].nat_ip
+}
+
 output "slot_count" {
   value = var.vm_count * var.slots_per_vm
 }

@@ -108,6 +108,32 @@ resource "terraform_data" "dispatcher" {
   }
 }
 
+# In-region harness VM: real deployments serve callers from nearby ingress,
+# so the official measurement runs from the same region. (An intercontinental
+# caller adds pure network RTT that says nothing about the system.)
+resource "google_compute_instance" "harness" {
+  name         = "vocobase-harness"
+  machine_type = "e2-standard-4"
+  zone         = var.gcp_zone
+  tags         = ["vocobase"]
+
+  boot_disk {
+    initialize_params {
+      image = "ubuntu-os-cloud/ubuntu-2404-lts-amd64"
+      size  = 20
+    }
+  }
+
+  network_interface {
+    network = "default"
+    access_config {}
+  }
+
+  metadata = {
+    ssh-keys = "${var.ssh_user}:${file(pathexpand(var.ssh_public_key_path))}"
+  }
+}
+
 # ---- firewall (default network) ----------------------------------------
 
 # Public: SSH, dispatcher API, WebRTC signaling + media.
