@@ -1,0 +1,8 @@
+{
+  "test": "local warm-slot call",
+  "date": "2026-08-09",
+  "stack": "deepgram + groq(llama-3.1-8b-instant) + cartesia",
+  "first_audio_s": 1.726,
+  "sdp_answer_s": 0.327,
+  "note": "offer POST -> first non-silent audio frame, local loopback"
+}
