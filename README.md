@@ -42,7 +42,28 @@ weights ship inside the pipecat package as a small onnx file. Byte-compiling at 
 (`UV_COMPILE_BYTECODE=1`) moves most of the import cost to build time.
 None of this matters to a caller, because all of it happens before a slot is marked ready.
 
-<!-- TODO: add droplet-measured breakdown + container start -> /ready time -->
+Container (image built with precompiled bytecode, laptop, no API keys —
+`results/container-startup-local-nokeys.json`):
+
+| Stage | Time |
+|---|---|
+| `docker run` → interpreter | ~1.7 s (exec) + docker overhead |
+| pipecat imports (precompiled) | 4.1 s |
+| VAD model load | 0.12 s |
+| provider TLS pre-warm | 3.4 s (Deepgram slow-rejects an empty key; real key is faster) |
+| **`docker run` → `/ready` (wall clock)** | **14.7 s** |
+
+That 14.7s is the **pool refill time** — always off the caller's path.
+
+<!-- TODO: repeat on the droplet with real keys -->
+
+The layered picture, before vs. after this design:
+
+| | slot creation | on the caller's path? |
+|---|---|---|
+| VM provision (~90s class) | Terraform `droplet_count` | never — far behind the pool |
+| container start → warm (~15s class) | `--restart=always` after each call | never — dispatcher gates on `/ready` |
+| session setup (~1-2s class) | WebRTC handshake + LLM + TTS first chunk | yes — the only thing that is |
 
 ## Architecture
 
