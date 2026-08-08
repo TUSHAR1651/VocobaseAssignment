@@ -133,6 +133,7 @@ from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.cartesia.tts import CartesiaTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
+from pipecat.services.groq.llm import GroqLLMService
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.transports.daily.transport import DailyParams
@@ -156,12 +157,35 @@ def _take_vad() -> "SileroVADAnalyzer":
     return SileroVADAnalyzer()
 
 
+# --- LLM backend: Groq free tier when GROQ_API_KEY is set, else OpenAI ---
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
+LLM_MODEL = os.getenv("LLM_MODEL", "llama-3.1-8b-instant")
+_SYSTEM_INSTRUCTION = (
+    "You are a friendly AI assistant. Respond naturally and keep your answers conversational."
+)
+
+
+def _build_llm():
+    if GROQ_API_KEY:
+        return GroqLLMService(
+            api_key=GROQ_API_KEY,
+            model=LLM_MODEL,
+            settings=GroqLLMService.Settings(system_instruction=_SYSTEM_INSTRUCTION),
+        )
+    return OpenAILLMService(
+        api_key=os.getenv("OPENAI_API_KEY"),
+        settings=OpenAILLMService.Settings(system_instruction=_SYSTEM_INSTRUCTION),
+    )
+
+
 # --- provider TLS pre-warm + readiness flip (background) -----------------
 _PREWARM_TARGETS = [
     ("deepgram", "https://api.deepgram.com/v1/projects",
      {"Authorization": f"Token {os.getenv('DEEPGRAM_API_KEY', '')}"}),
-    ("openai", "https://api.openai.com/v1/models",
-     {"Authorization": f"Bearer {os.getenv('OPENAI_API_KEY', '')}"}),
+    ("groq" if GROQ_API_KEY else "openai",
+     "https://api.groq.com/openai/v1/models" if GROQ_API_KEY
+     else "https://api.openai.com/v1/models",
+     {"Authorization": f"Bearer {GROQ_API_KEY or os.getenv('OPENAI_API_KEY', '')}"}),
     ("cartesia", "https://api.cartesia.ai/",
      {"X-API-Key": os.getenv("CARTESIA_API_KEY", "")}),
 ]
@@ -200,7 +224,7 @@ threading.Thread(target=_prewarm_then_ready, daemon=True).start()
 
 
 async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
-    logger.info(f"Starting bot")
+    logger.info("Starting bot")
 
     stt = DeepgramSTTService(api_key=os.getenv("DEEPGRAM_API_KEY"))
 
@@ -211,12 +235,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         ),
     )
 
-    llm = OpenAILLMService(
-        api_key=os.getenv("OPENAI_API_KEY"),
-        settings=OpenAILLMService.Settings(
-            system_instruction="You are a friendly AI assistant. Respond naturally and keep your answers conversational.",
-        ),
-    )
+    llm = _build_llm()
 
     context = LLMContext()
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
@@ -255,7 +274,7 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
-        logger.info(f"Client disconnected")
+        logger.info("Client disconnected")
         await task.cancel()
 
     runner = PipelineRunner(handle_sigint=runner_args.handle_sigint)

@@ -13,8 +13,10 @@ echo "${ghcr_token}" | docker login ghcr.io -u "${ghcr_user}" --password-stdin
 
 cat > /etc/bot.env <<'EOF'
 DEEPGRAM_API_KEY=${deepgram_api_key}
-OPENAI_API_KEY=${openai_api_key}
 CARTESIA_API_KEY=${cartesia_api_key}
+GROQ_API_KEY=${groq_api_key}
+LLM_MODEL=${llm_model}
+OPENAI_API_KEY=${openai_api_key}
 EXIT_AFTER_CALL=1
 EOF
 chmod 600 /etc/bot.env

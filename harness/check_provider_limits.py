@@ -38,13 +38,13 @@ async def hold_ws(session, name, i, url, headers, hold_s, results):
         results.append((i, f"{type(e).__name__}: {e}"))
 
 
-async def openai_completion(session, i, key, results):
+async def openai_completion(session, i, key, results, base_url, model):
     try:
         async with session.post(
-            "https://api.openai.com/v1/chat/completions",
+            f"{base_url}/chat/completions",
             headers={"Authorization": f"Bearer {key}"},
             json={
-                "model": "gpt-4o-mini",
+                "model": model,
                 "messages": [{"role": "user", "content": "hi"}],
                 "max_tokens": 5,
             },
@@ -78,7 +78,13 @@ async def main():
 
     dg_key = os.environ.get("DEEPGRAM_API_KEY", "")
     ca_key = os.environ.get("CARTESIA_API_KEY", "")
+    gq_key = os.environ.get("GROQ_API_KEY", "")
     oa_key = os.environ.get("OPENAI_API_KEY", "")
+    if gq_key and not gq_key.startswith("PASTE"):
+        llm = ("Groq", gq_key, "https://api.groq.com/openai/v1",
+               os.environ.get("LLM_MODEL", "llama-3.1-8b-instant"))
+    else:
+        llm = ("OpenAI", oa_key, "https://api.openai.com/v1", "gpt-4o-mini")
 
     async with aiohttp.ClientSession() as session:
         if dg_key:
@@ -111,14 +117,16 @@ async def main():
         else:
             print("Cartesia: no key, skipped")
 
-        if oa_key:
+        llm_name, llm_key, llm_base, llm_model = llm
+        if llm_key and not llm_key.startswith("PASTE"):
             results = []
             await asyncio.gather(*[
-                openai_completion(session, i, oa_key, results) for i in range(args.n)
+                openai_completion(session, i, llm_key, results, llm_base, llm_model)
+                for i in range(args.n)
             ])
-            report("OpenAI (parallel completions)", results, args.n)
+            report(f"{llm_name} (parallel completions, {llm_model})", results, args.n)
         else:
-            print("OpenAI: no key, skipped")
+            print(f"{llm_name}: no key, skipped")
 
 
 if __name__ == "__main__":

@@ -18,8 +18,10 @@ resource "digitalocean_droplet" "bot" {
     bot_image         = var.bot_image
     slots_per_droplet = var.slots_per_droplet
     deepgram_api_key  = var.deepgram_api_key
-    openai_api_key    = var.openai_api_key
     cartesia_api_key  = var.cartesia_api_key
+    groq_api_key      = var.groq_api_key
+    llm_model         = var.llm_model
+    openai_api_key    = var.openai_api_key
   })
 }
 

@@ -14,6 +14,12 @@ single-conversation containers per small VM. A dispatcher hands callers **only**
 are hot (imports done, VAD model in memory, provider TLS pre-warmed). Boot and warmup still
 exist — they just run *behind* the pool, never in front of a caller.
 
+**LLM note:** the quickstart ships wired to OpenAI, whose API now requires prepaid billing.
+We run the same OpenAI-compatible pipeline against **Groq's free tier**
+(`llama-3.1-8b-instant`, `GROQ_API_KEY` set ⇒ pipecat's `GroqLLMService`); set
+`OPENAI_API_KEY` and unset `GROQ_API_KEY` to switch back. Groq's faster first-token
+latency slightly *helps* time-to-first-audio; nothing in the infrastructure changes.
+
 Considered and rejected:
 - **More dedicated-task spares (the status quo):** works, but idle cost scales linearly at
   full-task price; it is exactly the "expensive bet" the brief rejects.

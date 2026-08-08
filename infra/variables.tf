@@ -72,9 +72,24 @@ variable "deepgram_api_key" {
   sensitive = true
 }
 
+variable "groq_api_key" {
+  description = "Groq free-tier key; when set the bot uses Groq as its LLM"
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "llm_model" {
+  description = "LLM model id (Groq model when groq_api_key is set)"
+  type        = string
+  default     = "llama-3.1-8b-instant"
+}
+
 variable "openai_api_key" {
-  type      = string
-  sensitive = true
+  description = "Only used when groq_api_key is empty"
+  type        = string
+  default     = ""
+  sensitive   = true
 }
 
 variable "cartesia_api_key" {
