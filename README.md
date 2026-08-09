@@ -4,6 +4,24 @@ Self-hosted deployment of the [pipecat-quickstart](https://github.com/pipecat-ai
 voice bot that keeps **p95 time-to-first-audio under 5 seconds** through a burst that
 exhausts steady-state capacity — without paying for a dedicated cloud task per warm slot.
 
+## Before → after: what actually changed
+
+| | Vocobase's design (the brief) | This design (as tested) |
+|---|---|---|
+| a "slot" is | a dedicated Fargate task (own vCPU+RAM, billed 24/7) | one container among 10 on a shared VM |
+| cost of a warm spare | $0.049/hr — same as a working bot | $0.007–0.027/hr — a RAM slice (0.4% CPU / 185 MB idle) |
+| routing | load balancer distributes blindly; busy bots reject and retry | dispatcher leases only slots that are **warm and free** |
+| "ready" means | health check green | *can produce first audio within ~2s* (imports done, VAD in memory, provider TLS warm) |
+| where the boot lives | on the caller's path once spares run out (90s of silence) | never on the caller's path — containers re-warm behind the pool (~35s), VMs are added behind it (~3min) |
+| app warmup (~20s of Python imports) | paid per cold start, in front of callers | paid at container start + mostly moved to image build (bytecode precompile) |
+| burst of 10 at capacity | pool drains → next callers wait ~95s | all 10 land warm → **p95 1.32s** |
+| deeper burst protection | linear cost at full-task price | near-free until active-call CPU binds |
+
+The core mechanism is unchanged from the brief — warm spares consumed in front, refilled
+behind. What changed is the **unit economics of a spare**: measured idle cost is ~100×
+below active cost, so the design separates them (RAM-cheap warm slots, CPU-priced active
+calls) instead of renting a full dedicated task for both.
+
 ## The approach (and what was rejected)
 
 **Chosen: a pre-warmed container pool on shared VMs.**
@@ -226,10 +244,31 @@ warm spares alone cost ≈ $0.49/hr — more than five times our entire 20-slot 
    (`ssh_source_cidr`-style tightening is a one-line change), slot control ports are
    VPC-internal only.
 
-## Scaling policy: designed, deliberately not implemented
+## The autoscaler we'd add (designed to work, deliberately not implemented)
 
-Fleet growth today is `vm_count` in Terraform (manual, ~3 min to serving). The automated
-policy we would run — and why each knob sits where it does:
+Fleet growth today is `vm_count` in Terraform (manual, ~3 min to serving). The controller
+that would automate it is a small loop — it could live inside the dispatcher, which
+already knows every slot's state:
+
+```
+every 15s:
+  free_warm  = slots that are ready ∧ not busy ∧ not leased     # dispatcher already tracks this
+  active     = slots currently on calls
+  vm_target  = clamp(ceil((active + SPARE_TARGET) / SLOTS_PER_VM), MIN_VMS, MAX_VMS)
+
+  if free_warm <= SPARE_TARGET and vm_target > vm_now:
+      add a VM now                    # ~3 min until its 10 slots are warm
+  if vm_target < vm_now for 10+ consecutive minutes:
+      drain one VM                    # stop leasing its slots → wait for its calls
+      delete it when fully idle       # to end → then remove (never drops a live call)
+```
+
+with `SPARE_TARGET = 10` (one full burst), `MIN_VMS = 2`, `SLOTS_PER_VM = 10`. Scale-up
+actions are just the cloud API call Terraform makes (`instances.insert` with the same
+startup script); new slots self-register warmth via `/ready`, so the dispatcher needs no
+coordination beyond an updated slot list.
+
+Why each knob sits where it does:
 
 - **Scale up when free-warm slots ≤ 10** (one full burst), *not* at near-exhaustion: a new
   VM has a ~3-minute blind window (boot + pull + warm), and the spares remaining at trigger
