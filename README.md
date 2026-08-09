@@ -22,6 +22,83 @@ behind. What changed is the **unit economics of a spare**: measured idle cost is
 below active cost, so the design separates them (RAM-cheap warm slots, CPU-priced active
 calls) instead of renting a full dedicated task for both.
 
+### Before: the design in the brief
+
+```mermaid
+flowchart LR
+    C[caller] --> LB["load balancer<br/>(blind — doesn't know who's free)"]
+    LB -->|"try a task; busy → reject, retry"| POOL
+
+    subgraph POOL["AWS Fargate — one dedicated task per slot"]
+        B["10 tasks: on calls"]
+        S["2 tasks: warm spares<br/>($0.049/hr each, idle)"]
+        BOOT["1 task: booting<br/>~90s"]
+    end
+
+    CTRL["controller<br/>desired = busy + spares"] -->|scale up / down| POOL
+    POOL -.->|"heartbeats (TTL)"| ST[(state store)]
+    ST --> CTRL
+
+    style S fill:#f5e6c8,stroke:#c17110
+    style BOOT fill:#dce7f2,stroke:#3d6c9e,stroke-dasharray: 5 5
+```
+
+**Its failure mode (what the burst test triggers):** calls 11–12 land on the two spares;
+call 13 arrives to an empty pool and waits out detection **plus the full 90s boot — in
+silence.** The fix of "more spares" costs $0.049/hr *each*, forever.
+
+### After: this solution
+
+```mermaid
+flowchart LR
+    C["caller / harness"] -->|"1 · POST /session"| D["dispatcher<br/>leases only warm + free slots<br/>pool dry → honest 503"]
+    D -->|"2 · here's your slot"| C
+    C ==>|"3 · WebRTC — first audio ≈1.2s"| S4
+
+    subgraph VM1["vm-1 · e2-standard-8 ($0.27/hr)"]
+        A1["10 warm bot containers<br/>idle: 0.4% CPU · 185MB each<br/>active: ~0.35 vCPU"]
+    end
+    subgraph VM2["vm-2 · e2-standard-8 ($0.27/hr)"]
+        S4["bot container<br/>(pre-warmed slot)"]
+        A2["9 more warm slots"]
+    end
+
+    D -.->|"polls /ready + /status every 1s (VPC)"| VM1
+    D -.-> VM2
+
+    REFILL["call ends → container exits →<br/>docker restarts it → re-warms ~35s<br/>ALWAYS OFF THE CALLER'S PATH"] -.-> VM2
+    GROW["fleet growth: terraform vm_count+1<br/>≈3 min, behind the pool"] -.-> VM1
+
+    style S4 fill:#f5e6c8,stroke:#c17110
+    style REFILL fill:#dcefe2,stroke:#2f7d4f
+    style GROW fill:#dce7f2,stroke:#3d6c9e,stroke-dasharray: 5 5
+```
+
+### The one structural change, side by side
+
+```mermaid
+flowchart LR
+    subgraph B4["BEFORE — burst has drained the pool"]
+        direction LR
+        c1["call arrives<br/>t=0"] --> bb["container boot<br/>provision · pull · warm<br/>≈90–115s ON the caller's path"] --> t1["bot speaks<br/>t ≈ 95s ✗"]
+    end
+    subgraph AF["AFTER — same moment, this design"]
+        direction LR
+        c2["call arrives<br/>t=0"] --> ws["warm slot<br/>already hot"] --> t2["bot speaks<br/>t ≈ 1.2s ✓"]
+        ob["boot + warmup<br/>run behind the pool"] -.->|refills| ws
+    end
+
+    style bb fill:#f4dcd6,stroke:#b23f2e
+    style ws fill:#f5e6c8,stroke:#c17110
+    style t2 fill:#dcefe2,stroke:#2f7d4f
+    style t1 fill:#f4dcd6,stroke:#b23f2e
+    style ob fill:#dce7f2,stroke:#3d6c9e,stroke-dasharray: 5 5
+```
+
+The 90-second boot never got faster — **it got moved**. Every viable answer to this
+assignment is some way of making that same move; ours makes the moved-to place
+(a standing warm pool) cheap enough to keep deep.
+
 ## The approach (and what was rejected)
 
 **Chosen: a pre-warmed container pool on shared VMs.**
