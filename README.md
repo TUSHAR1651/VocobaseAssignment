@@ -1,8 +1,30 @@
 # Vocobase assignment — cold start on a self-hosted voice bot fleet
 
 Self-hosted deployment of the [pipecat-quickstart](https://github.com/pipecat-ai/pipecat-quickstart)
-voice bot that keeps **p95 time-to-first-audio under 5 seconds** through a burst that
-exhausts steady-state capacity — without paying for a dedicated cloud task per warm slot.
+voice bot, engineered so that **no caller ever waits on a container boot**.
+
+## The result
+
+| | |
+|---|---|
+| **p95 time-to-first-audio (10-session burst)** | **1.321 s** — target < 5 s · run 2: 1.439 s |
+| median | 1.204 s (run 2: 1.175 s) |
+| sessions | 20/20 concurrent, zero failures, every burst call landed warm |
+| idle capacity cost @ 10 concurrent | **$0.27/hr** (vs $0.49/hr for dedicated-task spares) |
+| stack | GCP (2 × e2-standard-8) · Deepgram STT+TTS · Groq LLM · Terraform |
+| status | infrastructure torn down after the recorded runs |
+
+Raw data for every run in [`results/`](results/); the passing runs are
+`burst-20260808-205711.csv` and `burst-20260809-065040.csv`.
+
+## The problem
+
+One container serves exactly one conversation, so concurrency = container count. A
+container takes ~90 s to boot and the app another ~20 s to warm up, but a caller must hear
+a voice within 5 s — including callers who arrive in a burst that drains the warm-spare
+pool. Keeping more dedicated spares works but costs full price per spare, around the
+clock. The assignment: make ready-to-serve capacity **cheap enough, or fast enough to
+produce**, that the burst stops being expensive.
 
 ## Before → after: what actually changed
 
@@ -99,7 +121,7 @@ The 90-second boot never got faster — **it got moved**. Every viable answer to
 assignment is some way of making that same move; ours makes the moved-to place
 (a standing warm pool) cheap enough to keep deep.
 
-### The cost arithmetic, shown
+## The cost arithmetic, shown
 
 ```text
 BEFORE — every warm spare is a dedicated Fargate task (1 vCPU + 2 GB):
@@ -127,9 +149,19 @@ AT 100 CONCURRENT:
            — including 100 warm spares; tighter packing lands under $1.9/hr
 ```
 
+| summary | steady 10 concurrent (as tested) | at 100 concurrent |
+|---|---|---|
+| bot hosts | 2 × e2-standard-8 = **$0.54/hr** | ~10 × e2-standard-8 = **$2.68/hr** |
+| capacity | 20 slots: 10 busy + 10 warm spares | 200 slots: 100 busy + 100 warm |
+| **idle capacity** (the assignment's number) | **$0.27/hr** | $1.34/hr, or ~$0.40/hr trimmed to a 30-spare burst window |
+| reference: Fargate task per slot | 10 spares alone ≈ $0.49/hr | 100 busy + spares ≈ $5.4+/hr |
+
 The shape of the argument, in one sentence: **the old design prices a spare like a
 worker; this design prices a spare like what it actually is — 185 MB of sleeping RAM —
 and prices the worker (0.35 vCPU per active call) only while it works.**
+
+(For scale: the entire test campaign ran ~2 hours of infrastructure at ≈ $0.67/hr
+including the harness VM — total spend under $1.50, then torn down.)
 
 ## The autoscaler we'd add (designed to work, deliberately not implemented)
 
@@ -174,84 +206,13 @@ under-provisioning, double-runs) need real soak testing — a half-tested autosc
 worse than a documented manual knob. The trade we accepted: ~$0.27/hr of standing spare
 capacity instead of an unattended program with billing powers.
 
-## The approach (and what was rejected)
-
-**Chosen: a pre-warmed container pool on shared VMs.**
-The bot's heavy work (STT/LLM/TTS) happens in Deepgram's, OpenAI's and Cartesia's clouds;
-the bot process itself just orchestrates audio and API calls. So a conversation slot does not
-need a dedicated machine — it needs a dedicated *container*. We pack 10 fully-warmed
-single-conversation containers per small VM. A dispatcher hands callers **only** slots that
-are hot (imports done, VAD model in memory, provider TLS pre-warmed). Boot and warmup still
-exist — they just run *behind* the pool, never in front of a caller.
-
-**LLM note:** the quickstart ships wired to OpenAI, whose API now requires prepaid billing.
-We run the same OpenAI-compatible pipeline against **Groq's free tier**
-(`llama-3.1-8b-instant`, `GROQ_API_KEY` set ⇒ pipecat's `GroqLLMService`); set
-`OPENAI_API_KEY` and unset `GROQ_API_KEY` to switch back. Groq's faster first-token
-latency slightly *helps* time-to-first-audio; nothing in the infrastructure changes.
-
-Considered and rejected:
-- **More dedicated-task spares (the status quo):** works, but idle cost scales linearly at
-  full-task price; it is exactly the "expensive bet" the brief rejects.
-- **Kubernetes with over-provisioned nodes:** same idea as ours with far more moving parts
-  than 20 slots justify.
-- **Fly.io suspended machines (resume ~1s, near-zero idle cost):** elegant, but leans on one
-  vendor's magic and is close to "managed hosting solves it for you."
-- **Process pre-fork:** milliseconds to clone a warm process, but sacrifices container
-  isolation and complicates operations.
-
-## Where the time actually goes (measured)
-
-Local measurements on the dev machine (Apple M-series; droplet numbers to be added):
-
-| Stage | Cold (first run) | Warm bytecode cache |
-|---|---|---|
-| pipecat core import | **18.7 s** | 1.2 s |
-| remaining pipeline imports | **5.7 s** | 1.1 s |
-| Silero VAD model load (bundled onnx, no download) | 0.05–0.1 s | 0.09 s |
-| provider TLS pre-warm (3 providers, parallel-ish) | — | ~0.7–5 s (first Deepgram call slow) |
-| runner HTTP up | — | <0.01 s |
-| **total to ready** | ~25 s | **8.1 s** |
-
-The headline: **the “20 seconds” is Python imports, not model loading.** The Silero
-weights ship inside the pipecat package as a small onnx file. Byte-compiling at image build
-(`UV_COMPILE_BYTECODE=1`) moves most of the import cost to build time.
-None of this matters to a caller, because all of it happens before a slot is marked ready.
-
-Container (image built with precompiled bytecode, laptop, no API keys —
-`results/container-startup-local-nokeys.json`):
-
-| Stage | Time |
-|---|---|
-| `docker run` → interpreter | ~1.7 s (exec) + docker overhead |
-| pipecat imports (precompiled) | 4.1 s |
-| VAD model load | 0.12 s |
-| provider TLS pre-warm | 3.4 s (Deepgram slow-rejects an empty key; real key is faster) |
-| **`docker run` → `/ready` (wall clock)** | **14.7 s** |
-
-That 14.7s is the **pool refill time** — always off the caller's path.
-
-Measured again on the cloud VMs with real keys (`e2-standard-8`, image pre-pulled):
-**container start → `/ready` ≈ 6 s** (imports 4.5 s precompiled, VAD 0.14 s, TLS prewarm
-0.6 s), and a full 10-container refresh on one VM reaches 20/20 pool-warm in **~15-35 s**.
-Per-call runtime cost, measured under load: **~0.35 vCPU per active call**; an idle warm
-slot is **0.4% CPU / 185 MB** — that asymmetry is the whole economics of the design.
-
-The layered picture, before vs. after this design:
-
-| | slot creation | on the caller's path? |
-|---|---|---|
-| VM provision (~90s class) | Terraform `droplet_count` | never — far behind the pool |
-| container start → warm (~15s class) | `--restart=always` after each call | never — dispatcher gates on `/ready` |
-| session setup (~1-2s class) | WebRTC handshake + LLM + TTS first chunk | yes — the only thing that is |
-
-## Architecture
+## Architecture as deployed
 
 ```
 caller/harness ──POST /session──> dispatcher (:8000, vm-1)
                                      │ polls /ready + /status (VPC, 1s)
                                      ▼
-             vm-1 (e2-standard-2, GCP)        vm-2 (e2-standard-2, GCP)
+             vm-1 (e2-standard-8, GCP)         vm-2 (e2-standard-8, GCP)
              bot-1..bot-10 containers          bot-1..bot-10 containers
              ports 8101-8110 (webrtc)          ports 8101-8110 (webrtc)
                    8201-8210 (control)               8201-8210 (control)
@@ -261,78 +222,41 @@ caller/harness ──POST /session──> dispatcher (:8000, vm-1)
 - A container **exits after its call**; `--restart=always` brings it back and it re-warms
   off the caller's path. `/ready` is honest: 200 only when the slot can speak within ~2s.
 - Sized for the test: 20 slots ⇒ 10 busy at steady state + 10 free-warm for the burst.
-
-## Repository map
-
-| Path | What it is |
-|---|---|
-| `bot/bot.py` | warm-slot bot (staged warmup, `/ready`, `/status`, exit-after-call). Diff against `bot/bot_original.py`. |
-| `bot/Dockerfile` | python:3.12-slim + uv-locked deps + build-time bytecode compile |
-| `dispatcher/` | FastAPI slot leaser — the only door callers walk through |
-| `harness/` | headless aiortc client: times POST-> first non-silent audio frame; burst runner |
-| `harness/check_provider_limits.py` | step-0 risk check: can the free tiers hold 20 concurrent connections? |
-| `infra/` | Terraform (GCP): 2 VMs, startup-script (docker + 10 warm bots each), firewall, dispatcher provisioning |
-| `scripts/` | build/push images, local startup measurement, **teardown** |
-
-## Runbook
-
-```bash
-# 0. one-time — terraform (brew-core no longer ships it; grab the binary)
-curl -sLO "https://releases.hashicorp.com/terraform/1.15.8/terraform_1.15.8_darwin_arm64.zip" \
-  && unzip -oq terraform_1.15.8_darwin_arm64.zip terraform && mv terraform ~/.local/bin/
-cp bot/env.example bot/.env             # fill the 3 API keys
-cd harness && uv run check_provider_limits.py --n 20   # provider concurrency risk check
-
-# 1. measure locally (results/startup-local.jsonl)
-./scripts/measure_startup.sh
-
-# 2. images
-docker login ghcr.io -u <gh-user>       # PAT with write:packages
-./scripts/build_and_push.sh <gh-user>   # then make the two packages public
-
-# 3. infra (GCP free trial; auth once via browser)
-gcloud auth application-default login
-cd infra && cp terraform.tfvars.example terraform.tfvars  # fill in
-terraform init && terraform apply       # outputs dispatcher_url
-# wait ~3-4 min for startup-script + warmup, check: curl <dispatcher_url>/slots
-
-# 4. the section-5 test
-cd ../harness
-uv run run_test.py --dispatcher <dispatcher_url> --steady 1 --burst 0   # smoke
-uv run run_test.py --dispatcher <dispatcher_url>                        # the real thing
-
-# 5. BILLING SAFETY — always, immediately after recording results
-./scripts/teardown.sh
-```
+- Pipeline per call: caller audio → Deepgram Nova (STT) → Groq `llama-3.1-8b-instant`
+  (LLM) → Deepgram Aura (TTS) → caller. Images live in GCP Artifact Registry inside the
+  same project.
 
 ## Test results (section 5)
 
 Run from the in-region harness VM (`vocobase-harness`, us-central1 — real deployments
 serve callers from nearby ingress; an intercontinental caller adds pure network RTT that
-says nothing about the system). Raw data: `results/burst-20260808-205711.csv`.
+says nothing about the system).
 
-Setup: 10 steady sessions started and held (system at capacity, all first-audio 0.54-1.63s).
+Setup: 10 steady sessions started and held (system at capacity, first-audio 0.53-1.63s).
 Then 10 burst sessions fired back-to-back, all kept alive:
 
-| burst session | slot | first audio (s) |
-|---|---|---|
-| 11 | vm2-s1 | 1.295 |
-| 12 | vm2-s2 | 1.342 |
-| 13 | vm2-s3 | 1.219 |
-| 14 | vm2-s4 | 1.028 |
-| 15 | vm2-s6 | 1.149 |
-| 16 | vm2-s5 | 1.188 |
-| 17 | vm2-s7 | 1.117 |
-| 18 | vm2-s8 | 0.910 |
-| 19 | vm2-s9 | 1.234 |
-| 20 | vm2-s10 | 1.224 |
+| burst session | slot | run 1 (s) | run 2 (s) |
+|---|---|---|---|
+| 11 | vm2-s1 | 1.295 | 1.151 |
+| 12 | vm2-s2/s3 | 1.342 | 1.213 |
+| 13 | vm2-s3/s2 | 1.219 | 1.140 |
+| 14 | vm2-s4 | 1.028 | 1.069 |
+| 15 | vm2-s6 | 1.149 | 1.200 |
+| 16 | vm2-s5 | 1.188 | 1.461 |
+| 17 | vm2-s7/s9 | 1.117 | 1.413 |
+| 18 | vm2-s8 | 0.910 | 1.287 |
+| 19 | vm2-s9/s7 | 1.234 | 1.130 |
+| 20 | vm2-s10 | 1.224 | 1.115 |
 
-**median = 1.204 s · p95 = 1.321 s · PASS (p95 < 5 s) with ~3.7 s headroom.**
-20/20 sessions connected; zero failures; every burst call landed on a pre-warmed slot.
+**Run 1: median 1.204 s · p95 1.321 s. Run 2: median 1.175 s · p95 1.439 s.
+PASS (p95 < 5 s) with ~3.6 s headroom — reproducibly.**
+20/20 sessions connected in both runs; zero failures; every burst call landed warm.
 
 For honesty: the same test measured from a laptop in India adds ~1.5-2 s of
 intercontinental RTT per session (single-call sample: 3.5 s) — still passing, but that
-number measures the ocean, not the design.
+number measures the ocean, not the design. One more honest note: test callers stay
+silent, so the greeting (canned TTS) is what's timed and the LLM engages only on real
+user speech; Groq was separately verified at 20 simultaneous completions.
 
 ## How we got there (three failed rounds, each worth more than the pass)
 
@@ -355,27 +279,73 @@ number measures the ocean, not the design.
    0.2-2.5 s; the LLM serves every turn after the greeting. `GREETING_MODE=llm` restores
    the quickstart behaviour — expect p95 to rise by roughly Groq's TTFB variance.
 
-## Cost
+## Where the time actually goes (measured)
 
-Prices from GCP's public pricing, us-central1 on-demand. Sizing follows the measured
-**0.35 vCPU per active call** (not slot count — idle slots are nearly free):
+Local measurements on the dev machine (Apple M-series):
 
-| | steady 10 concurrent (as tested) | at 100 concurrent |
+| Stage | Cold (first run) | Warm bytecode cache |
 |---|---|---|
-| bot hosts | 2 × e2-standard-8 ≈ **$0.54/hr** (~$392/mo list) | ~10 × e2-standard-8 ≈ **$2.68/hr** |
-| capacity | 20 slots: 10 busy + 10 warm spares | 200 slots: 100 busy + 100 warm |
-| **idle capacity** (the assignment's number) | 10 spare slots ≈ half the fleet ≈ **$0.27/hr** | 100 spares ≈ **$1.34/hr**, or trim spares to ~30 (one burst-window's worth) ≈ $0.40/hr |
-| reference: dedicated Fargate task per slot | 10 spares ≈ $0.49/hr idle | 100 busy + spares ≈ $5.4+/hr |
+| pipecat core import | **18.7 s** | 1.2 s |
+| remaining pipeline imports | **5.7 s** | 1.1 s |
+| Silero VAD model load (bundled onnx, no download) | 0.05–0.1 s | 0.09 s |
+| provider TLS pre-warm (3 providers) | — | ~0.7–5 s (first Deepgram call slow) |
+| runner HTTP up | — | <0.01 s |
+| **total to ready** | ~25 s | **8.1 s** |
 
-Two honest notes: (1) the e2-standard-8 sizing buys *active-call* headroom — a fleet that
-is mostly idle can pack far more warm spares per VM (RAM-bound, ~40/VM) and gate actual
-call admission per host, making deep spare pools even cheaper; (2) the test ran ~2 hours of
-infra at ≈ $0.67/hr including the harness VM — total spend under $1.5, then torn down.
+The headline: **the "20 seconds" is Python imports, not model loading.** The Silero
+weights ship inside the pipecat package as a small onnx file. Byte-compiling at image build
+(`UV_COMPILE_BYTECODE=1`) moves most of the import cost to build time.
+None of this matters to a caller, because all of it happens before a slot is marked ready.
 
-Reference point: a dedicated 1 vCPU / 2 GB Fargate task is ≈ $0.049/hr, so ten dedicated
-warm spares alone cost ≈ $0.49/hr — more than five times our entire 20-slot fleet.
+Container (laptop, no API keys — `results/container-startup-local-nokeys.json`):
 
-<!-- TODO: finalize arithmetic with the actual droplet size chosen after memory measurement -->
+| Stage | Time |
+|---|---|
+| `docker run` → interpreter | ~1.7 s (exec) + docker overhead |
+| pipecat imports (precompiled) | 4.1 s |
+| VAD model load | 0.12 s |
+| provider TLS pre-warm | 3.4 s (Deepgram slow-rejects an empty key; real key is faster) |
+| **`docker run` → `/ready` (wall clock)** | **14.7 s** |
+
+Measured again on the cloud VMs with real keys (`e2-standard-8`, image pre-pulled):
+**container start → `/ready` ≈ 6 s** (imports 4.5 s precompiled, VAD 0.14 s, TLS prewarm
+0.6 s), and a full 10-container refresh on one VM reaches 20/20 pool-warm in **~15-35 s**.
+Per-call runtime cost, measured under load: **~0.35 vCPU per active call**; an idle warm
+slot is **0.4% CPU / 185 MB** — that asymmetry is the whole economics of the design.
+
+The layered picture:
+
+| | slot creation | on the caller's path? |
+|---|---|---|
+| VM provision (~90s class) | Terraform `vm_count` | never — far behind the pool |
+| container start → warm (~6-35s class) | `--restart=always` after each call | never — dispatcher gates on `/ready` |
+| session setup (~1-2s class) | WebRTC handshake + TTS first chunk | yes — the only thing that is |
+
+## The approach (and what was rejected)
+
+**Chosen: a pre-warmed container pool on shared VMs.**
+The bot's heavy work (STT/LLM/TTS) happens in the providers' clouds; the bot process
+itself just orchestrates audio and API calls. So a conversation slot does not need a
+dedicated machine — it needs a dedicated *container*. We pack 10 fully-warmed
+single-conversation containers per VM. A dispatcher hands callers **only** slots that
+are hot. Boot and warmup still exist — they just run *behind* the pool.
+
+**Provider swaps (both forced, both documented):** the quickstart ships wired to
+OpenAI + Cartesia. OpenAI's API requires prepaid billing → we run the same
+OpenAI-compatible pipeline on **Groq's free tier** (`GROQ_API_KEY` ⇒ pipecat's
+`GroqLLMService`; set `OPENAI_API_KEY` and unset Groq to switch back). Cartesia's free
+tier caps at 2 concurrent syntheses → TTS defaults to **Deepgram Aura**
+(`TTS_PROVIDER=cartesia` restores the original voice).
+
+Considered and rejected:
+- **More dedicated-task spares (the status quo):** works, but idle cost scales linearly at
+  full-task price; it is exactly the "expensive bet" the brief rejects.
+- **Kubernetes with over-provisioned nodes:** same idea as ours with far more moving parts
+  than 20 slots justify.
+- **Fly.io suspended machines (resume ~1s, near-zero idle cost):** elegant, but leans on one
+  vendor's magic and is close to "managed hosting solves it for you."
+- **Process pre-fork:** milliseconds to clone a warm process, but sacrifices container
+  isolation and complicates operations.
 
 ## What breaks first
 
@@ -385,7 +355,7 @@ warm spares alone cost ≈ $0.49/hr — more than five times our entire 20-slot 
    simultaneous; not verified to 100). At scale these are *contractual* limits, not
    engineering ones — and idle-connection probes won't reveal them; only real bursts do.
 2. **A burst larger than the free-warm pool.** Refill has two speeds: container restart on
-   an existing VM (~15-35s, off-path) and adding a VM (~90s+, Terraform `vm_count`). A
+   an existing VM (~15-35s, off-path) and adding a VM (~3min, Terraform `vm_count`). A
    second 10-session burst inside that window hits the dispatcher's honest 503. Same cliff
    as the original design — pushed further out and far cheaper to push further still.
 3. **Dispatcher is a SPOF** (single process, in-memory leases). Fine for the assignment;
@@ -397,6 +367,7 @@ warm spares alone cost ≈ $0.49/hr — more than five times our entire 20-slot 
    VPC-internal only.
 
 ## With more time
+
 - Separate *warm-slot density* from *active-call admission*: pack ~40 RAM-cheap warm slots
   per VM, cap active calls per host at CPU capacity — deep spare pools at near-zero cost.
 - Slot readiness gated on a periodic synthetic call (true end-to-end), not just TLS pre-warm.
@@ -404,6 +375,49 @@ warm spares alone cost ≈ $0.49/hr — more than five times our entire 20-slot 
   that do real burst syntheses, not idle connections.
 - A regional ingress story (telephony gateway per region) so the in-region measurement is
   the universal caller experience.
+
+## Repository map
+
+| Path | What it is |
+|---|---|
+| `bot/bot.py` | warm-slot bot (staged warmup, `/ready`, `/status`, exit-after-call, STUN fix). Diff against `bot/bot_original.py`. |
+| `bot/Dockerfile` | python:3.12-slim + uv-locked deps + build-time bytecode compile |
+| `dispatcher/` | FastAPI slot leaser — the only door callers walk through |
+| `harness/` | headless aiortc client: times POST → first non-silent audio frame; burst runner |
+| `harness/check_provider_limits.py` | provider concurrency risk check (and the false-negative lesson: probe real syntheses, not idle sockets) |
+| `infra/` | Terraform (GCP): 2 bot VMs + harness VM, startup scripts, firewall, Artifact Registry, dispatcher provisioning |
+| `scripts/` | build/push images, local startup measurement, **teardown** |
+| `results/` | raw CSVs/JSONs behind every number above |
+
+## Runbook
+
+```bash
+# 0. one-time
+#    terraform binary: https://developer.hashicorp.com/terraform/install
+#    gcloud CLI:       https://cloud.google.com/sdk/docs/install
+cp bot/env.example bot/.env                       # fill DEEPGRAM/GROQ (or OPENAI) keys
+gcloud auth login --update-adc                    # one browser approval
+
+# 1. measure locally (results/startup-local.jsonl)
+./scripts/measure_startup.sh
+
+# 2. infra + images (GCP project with billing; registry is created by terraform)
+cd infra && cp terraform.tfvars.example terraform.tfvars   # fill in
+terraform init
+terraform apply -target=google_artifact_registry_repository.vocobase -auto-approve
+cd .. && ./scripts/build_and_push.sh <gcp-project-id> us-central1
+cd infra && terraform apply                       # outputs dispatcher_url + harness_ip
+# wait ~3-4 min, then: curl <dispatcher_url>/slots  → expect free_warm: 20
+
+# 3. the section-5 test (from the in-region harness VM)
+gcloud compute scp harness/session.py harness/run_test.py harness/pyproject.toml \
+  vocobase-harness:~/harness/ --zone us-central1-a
+gcloud compute ssh vocobase-harness --zone us-central1-a --command \
+  "cd ~/harness && uv sync && uv run run_test.py --dispatcher <dispatcher_url>"
+
+# 4. BILLING SAFETY — always, immediately after recording results
+./scripts/teardown.sh
+```
 
 ## Demo video
 
