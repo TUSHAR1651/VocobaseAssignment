@@ -421,4 +421,6 @@ gcloud compute ssh vocobase-harness --zone us-central1-a --command \
 
 ## Demo video
 
-<!-- TODO: link -->
+▶ **[demo/demo.mov](demo/demo.mov)** — the section-5 test running live: 20 warm slots
+on the dispatcher, the 10-session burst landing (`busy=20`), every first-audio timing
+printing, and the verdict — **median 1.20 s · p95 1.39 s · PASS**.
