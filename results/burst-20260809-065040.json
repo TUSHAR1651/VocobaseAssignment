@@ -1,0 +1,118 @@
+{
+  "burst": [
+    {
+      "idx": 11,
+      "phase": "burst",
+      "slot": "vm2-s1",
+      "t_first_audio_s": 1.151,
+      "error": null,
+      "events": {
+        "dispatcher_s": 0.013,
+        "answer_s": 0.507
+      }
+    },
+    {
+      "idx": 12,
+      "phase": "burst",
+      "slot": "vm2-s3",
+      "t_first_audio_s": 1.213,
+      "error": null,
+      "events": {
+        "dispatcher_s": 0.019,
+        "answer_s": 0.38
+      }
+    },
+    {
+      "idx": 13,
+      "phase": "burst",
+      "slot": "vm2-s2",
+      "t_first_audio_s": 1.14,
+      "error": null,
+      "events": {
+        "dispatcher_s": 0.016,
+        "answer_s": 0.523
+      }
+    },
+    {
+      "idx": 14,
+      "phase": "burst",
+      "slot": "vm2-s4",
+      "t_first_audio_s": 1.069,
+      "error": null,
+      "events": {
+        "dispatcher_s": 0.019,
+        "answer_s": 0.419
+      }
+    },
+    {
+      "idx": 15,
+      "phase": "burst",
+      "slot": "vm2-s6",
+      "t_first_audio_s": 1.2,
+      "error": null,
+      "events": {
+        "dispatcher_s": 0.02,
+        "answer_s": 0.379
+      }
+    },
+    {
+      "idx": 16,
+      "phase": "burst",
+      "slot": "vm2-s5",
+      "t_first_audio_s": 1.461,
+      "error": null,
+      "events": {
+        "dispatcher_s": 0.019,
+        "answer_s": 0.545
+      }
+    },
+    {
+      "idx": 17,
+      "phase": "burst",
+      "slot": "vm2-s9",
+      "t_first_audio_s": 1.413,
+      "error": null,
+      "events": {
+        "dispatcher_s": 0.02,
+        "answer_s": 0.378
+      }
+    },
+    {
+      "idx": 18,
+      "phase": "burst",
+      "slot": "vm2-s8",
+      "t_first_audio_s": 1.287,
+      "error": null,
+      "events": {
+        "dispatcher_s": 0.019,
+        "answer_s": 0.385
+      }
+    },
+    {
+      "idx": 19,
+      "phase": "burst",
+      "slot": "vm2-s7",
+      "t_first_audio_s": 1.13,
+      "error": null,
+      "events": {
+        "dispatcher_s": 0.017,
+        "answer_s": 0.508
+      }
+    },
+    {
+      "idx": 20,
+      "phase": "burst",
+      "slot": "vm2-s10",
+      "t_first_audio_s": 1.115,
+      "error": null,
+      "events": {
+        "dispatcher_s": 0.026,
+        "answer_s": 0.491
+      }
+    }
+  ],
+  "verdict": {
+    "median_s": 1.175,
+    "p95_s": 1.439
+  }
+}
