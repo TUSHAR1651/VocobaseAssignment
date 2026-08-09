@@ -131,6 +131,49 @@ The shape of the argument, in one sentence: **the old design prices a spare like
 worker; this design prices a spare like what it actually is — 185 MB of sleeping RAM —
 and prices the worker (0.35 vCPU per active call) only while it works.**
 
+## The autoscaler we'd add (designed to work, deliberately not implemented)
+
+Fleet growth today is `vm_count` in Terraform (manual, ~3 min to serving). The controller
+that would automate it is a small loop — it could live inside the dispatcher, which
+already knows every slot's state:
+
+```
+every 15s:
+  free_warm  = slots that are ready ∧ not busy ∧ not leased     # dispatcher already tracks this
+  active     = slots currently on calls
+  vm_target  = clamp(ceil((active + SPARE_TARGET) / SLOTS_PER_VM), MIN_VMS, MAX_VMS)
+
+  if free_warm <= SPARE_TARGET and vm_target > vm_now:
+      add a VM now                    # ~3 min until its 10 slots are warm
+  if vm_target < vm_now for 10+ consecutive minutes:
+      drain one VM                    # stop leasing its slots → wait for its calls
+      delete it when fully idle       # to end → then remove (never drops a live call)
+```
+
+with `SPARE_TARGET = 10` (one full burst), `MIN_VMS = 2`, `SLOTS_PER_VM = 10`. Scale-up
+actions are just the cloud API call Terraform makes (`instances.insert` with the same
+startup script); new slots self-register warmth via `/ready`, so the dispatcher needs no
+coordination beyond an updated slot list.
+
+Why each knob sits where it does:
+
+- **Scale up when free-warm slots ≤ 10** (one full burst), *not* at near-exhaustion: a new
+  VM has a ~3-minute blind window (boot + pull + warm), and the spares remaining at trigger
+  time are the only thing protecting callers during it.
+- **Scale down only after utilization stays low for 10+ minutes**, and only by *draining*
+  (stop leasing the VM's slots → wait for its calls to end → delete). Anything faster
+  either thrashes on oscillating traffic or hangs up live callers.
+- **Hard `max_vms` cap and no scaling on correlated failures**: a provider outage marks
+  many bots failed at once; a naive "failed = load" trigger would spawn billed VMs forever
+  into the same outage (we watched Cartesia fail 6 bots simultaneously — real risk).
+- **Minimum 2 VMs** for blast radius, always.
+
+We chose not to implement this for the assignment: a controller holding VM create/delete
+credentials is a critical component whose failure modes (leaked VMs, silent
+under-provisioning, double-runs) need real soak testing — a half-tested autoscaler is
+worse than a documented manual knob. The trade we accepted: ~$0.27/hr of standing spare
+capacity instead of an unattended program with billing powers.
+
 ## The approach (and what was rejected)
 
 **Chosen: a pre-warmed container pool on shared VMs.**
@@ -352,49 +395,6 @@ warm spares alone cost ≈ $0.49/hr — more than five times our entire 20-slot 
    (they are the product surface), SSH is key-only but not IP-restricted
    (`ssh_source_cidr`-style tightening is a one-line change), slot control ports are
    VPC-internal only.
-
-## The autoscaler we'd add (designed to work, deliberately not implemented)
-
-Fleet growth today is `vm_count` in Terraform (manual, ~3 min to serving). The controller
-that would automate it is a small loop — it could live inside the dispatcher, which
-already knows every slot's state:
-
-```
-every 15s:
-  free_warm  = slots that are ready ∧ not busy ∧ not leased     # dispatcher already tracks this
-  active     = slots currently on calls
-  vm_target  = clamp(ceil((active + SPARE_TARGET) / SLOTS_PER_VM), MIN_VMS, MAX_VMS)
-
-  if free_warm <= SPARE_TARGET and vm_target > vm_now:
-      add a VM now                    # ~3 min until its 10 slots are warm
-  if vm_target < vm_now for 10+ consecutive minutes:
-      drain one VM                    # stop leasing its slots → wait for its calls
-      delete it when fully idle       # to end → then remove (never drops a live call)
-```
-
-with `SPARE_TARGET = 10` (one full burst), `MIN_VMS = 2`, `SLOTS_PER_VM = 10`. Scale-up
-actions are just the cloud API call Terraform makes (`instances.insert` with the same
-startup script); new slots self-register warmth via `/ready`, so the dispatcher needs no
-coordination beyond an updated slot list.
-
-Why each knob sits where it does:
-
-- **Scale up when free-warm slots ≤ 10** (one full burst), *not* at near-exhaustion: a new
-  VM has a ~3-minute blind window (boot + pull + warm), and the spares remaining at trigger
-  time are the only thing protecting callers during it.
-- **Scale down only after utilization stays low for 10+ minutes**, and only by *draining*
-  (stop leasing the VM's slots → wait for its calls to end → delete). Anything faster
-  either thrashes on oscillating traffic or hangs up live callers.
-- **Hard `max_vms` cap and no scaling on correlated failures**: a provider outage marks
-  many bots failed at once; a naive "failed = load" trigger would spawn billed VMs forever
-  into the same outage (we watched Cartesia fail 6 bots simultaneously — real risk).
-- **Minimum 2 VMs** for blast radius, always.
-
-We chose not to implement this for the assignment: a controller holding VM create/delete
-credentials is a critical component whose failure modes (leaked VMs, silent
-under-provisioning, double-runs) need real soak testing — a half-tested autoscaler is
-worse than a documented manual knob. The trade we accepted: ~$0.27/hr of standing spare
-capacity instead of an unattended program with billing powers.
 
 ## With more time
 - Separate *warm-slot density* from *active-call admission*: pack ~40 RAM-cheap warm slots
