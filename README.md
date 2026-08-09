@@ -99,6 +99,38 @@ The 90-second boot never got faster — **it got moved**. Every viable answer to
 assignment is some way of making that same move; ours makes the moved-to place
 (a standing warm pool) cheap enough to keep deep.
 
+### The cost arithmetic, shown
+
+```text
+BEFORE — every warm spare is a dedicated Fargate task (1 vCPU + 2 GB):
+
+  one task-hour        = 1 × $0.04048 (vCPU) + 2 × $0.004445 (GB)  = $0.0494/hr
+  10 warm spares       = 10 × $0.0494                              = $0.49/hr  ≈ $356/month
+  each additional spare: +$0.0494/hr, around the clock, forever
+
+
+AFTER — slots share VMs (e2-standard-8: 8 vCPU / 32 GB = $0.268/hr on-demand):
+
+  fleet as tested      = 2 VMs × $0.268                            = $0.536/hr for 20 slots
+  cost per slot        = $0.536 ÷ 20                               = $0.027/hr
+  idle capacity        = 10 spare slots × $0.027                   = $0.27/hr  ≈ $193/month   (−45%)
+
+  and spares are RAM-bound (185 MB each), so packed as pure standby:
+  40 slots per VM      → $0.268 ÷ 40                               = $0.0067/hr per spare     (−86%)
+
+
+AT 100 CONCURRENT:
+
+  before:  100 busy tasks = 100 × $0.0494                          = $4.94/hr  + spares on top
+  after:   active CPU needed = 100 calls × 0.35 vCPU               = 35 vCPU
+           provisioned: 10 × e2-standard-8 (80 vCPU, roomy)        = $2.68/hr
+           — including 100 warm spares; tighter packing lands under $1.9/hr
+```
+
+The shape of the argument, in one sentence: **the old design prices a spare like a
+worker; this design prices a spare like what it actually is — 185 MB of sleeping RAM —
+and prices the worker (0.35 vCPU per active call) only while it works.**
+
 ## The approach (and what was rejected)
 
 **Chosen: a pre-warmed container pool on shared VMs.**
